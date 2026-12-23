@@ -109,6 +109,7 @@ DISABLE_REGEX = re.compile(r'# *(fmt|autopep8): *off')
 ENCODING_MAGIC_COMMENT = re.compile(
     r'^[ \t\f]*#.*?coding[:=][ \t]*([-_.a-zA-Z0-9]+)'
 )
+FSTRING_BRACE_REGEX = re.compile(r'(\\N\{[^{}]*\})|([{}])')
 COMPARE_TYPE_REGEX = re.compile(
     r'([=!]=)\s+type(?:\s*\(\s*([^)]*[^ )])\s*\))'
     r'|\btype(?:\s*\(\s*([^)]*[^ )])\s*\))\s+([=!]=)'
@@ -1714,16 +1715,22 @@ def untokenize_without_newlines(tokens):
     text = ''
     last_row = 0
     last_column = -1
+    in_fstring_text = False
 
-    for t in tokens:
+    for t in _restore_fstring_text(tokens):
         token_string = t[1]
         (start_row, start_column) = t[2]
         (end_row, end_column) = t[3]
+
+        # The columns do not include the second brace of "{{" and "}}".
+        after_fstring_text = in_fstring_text
+        in_fstring_text = _is_fstring_text(t)
 
         if start_row > last_row:
             last_column = 0
         if (
             (start_column > last_column or token_string == '\n') and
+            not (in_fstring_text or after_fstring_text) and
             not text.endswith(' ')
         ):
             text += ' '
@@ -2104,7 +2111,7 @@ class ReformattedLines(object):
         self._bracket_depth = 0
         self._prev_item = None
         self._prev_prev_item = None
-        self._in_fstring = False
+        self._fstring_depth = 0
 
     def __repr__(self):
         return self.emit()
@@ -2172,7 +2179,7 @@ class ReformattedLines(object):
              curr_text[0] != ':' and
 
              # Don't place a space inside an f-string
-             not self._in_fstring and
+             not self._fstring_depth and
 
              # Don't split up ending brackets by spaces.
              ((prev_text[-1] in '}])' and curr_text[0] not in '.,}])') or
@@ -2235,10 +2242,15 @@ class ReformattedLines(object):
         inserted inside of a container or not.
 
         """
+        if self._prev_item and self._prev_item.is_fstring_end:
+            self._fstring_depth -= 1
         if item.is_fstring_start:
-            self._in_fstring = True
-        elif self._prev_item and self._prev_item.is_fstring_end:
-            self._in_fstring = False
+            self._fstring_depth += 1
+
+        if item.is_fstring_text or item.is_fstring_end:
+            self._lines.append(item)
+            self._prev_item, self._prev_prev_item = item, self._prev_item
+            return
 
         if self._prev_item and self._prev_item.is_string and item.is_string:
             # Place consecutive string literals on separate lines.
@@ -2266,18 +2278,26 @@ class ReformattedLines(object):
         self._lines.append(item)
         self._prev_item, self._prev_prev_item = item, self._prev_item
 
-        if item_text in '([{' and not self._in_fstring:
+        if item_text in '([{' and not self._fstring_depth:
             self._bracket_depth += 1
 
-        elif item_text in '}])' and not self._in_fstring:
+        elif item_text in '}])' and not self._fstring_depth:
             self._bracket_depth -= 1
             assert self._bracket_depth >= 0
 
     def _add_container(self, container, indent_amt, break_after_open_bracket):
         actual_indent = indent_amt + 1
 
+        # A line break before a replacement field would become part of the
+        # f-string.
+        is_replacement_field = self._fstring_depth and (
+            self._prev_item.is_fstring_start or
+            self._prev_item.is_fstring_text or
+            str(self._prev_item) in ('}', ':'))
+
         if (
             str(self._prev_item) != '=' and
+            not is_replacement_field and
             not self.line_empty() and
             not self.fits_on_current_line(
                 container.size + self._bracket_depth + 2)
@@ -2431,6 +2451,12 @@ class Atom(object):
             reflowed_lines.add_comment(self)
             return
 
+        if self.is_fstring_text or self.is_fstring_end:
+            # A space or a line break would become part of the string.
+            reflowed_lines.add(self, len(continued_indent),
+                               break_after_open_bracket)
+            return
+
         total_size = extent if extent else self.size
 
         if self._atom.token_string not in ',:([{}])':
@@ -2462,7 +2488,8 @@ class Atom(object):
 
     @property
     def is_keyword(self):
-        return keyword.iskeyword(self._atom.token_string)
+        return (keyword.iskeyword(self._atom.token_string) and
+                not self.is_fstring_text)
 
     @property
     def is_string(self):
@@ -2473,6 +2500,10 @@ class Atom(object):
         if not IS_SUPPORT_TOKEN_FSTRING:
             return False
         return self._atom.token_type == tokenize.FSTRING_START
+
+    @property
+    def is_fstring_text(self):
+        return _is_fstring_text(self._atom)
 
     @property
     def is_fstring_end(self):
@@ -2490,11 +2521,11 @@ class Atom(object):
 
     @property
     def is_comma(self):
-        return self._atom.token_string == ','
+        return self._atom.token_string == ',' and not self.is_fstring_text
 
     @property
     def is_colon(self):
-        return self._atom.token_string == ':'
+        return self._atom.token_string == ':' and not self.is_fstring_text
 
     @property
     def size(self):
@@ -2576,6 +2607,7 @@ class Container(object):
                 if (
                     str(item) not in ['.', '%', 'in'] and
                     next_item and not isinstance(next_item, Container) and
+                    not next_item.is_fstring_text and
                     str(next_item) != ':' and
                     next_next_item and (not isinstance(next_next_item, Atom) or
                                         str(next_item) == 'not') and
@@ -2713,6 +2745,30 @@ class IfExpression(Container):
     """A high-level representation of an if-expression."""
 
 
+def _is_fstring_text(tok):
+    """Return True if the token is the literal text of an f-string."""
+    return IS_SUPPORT_TOKEN_FSTRING and tok[0] == tokenize.FSTRING_MIDDLE
+
+
+def _restore_fstring_text(tokens):
+    """Return the tokens with the text of f-strings as it is in the source.
+
+    The tokenizer returns a single brace for "{{" and "}}". The braces of
+    "\\N{...}" are not doubled in the source. It also returns empty text after
+    a nested replacement field, which is left out.
+
+    """
+    result = []
+    for tok in tokens:
+        if _is_fstring_text(tok):
+            if not tok[1]:
+                continue
+            text = FSTRING_BRACE_REGEX.sub(r'\1\2\2', tok[1])
+            tok = (tok[0], text) + tuple(tok[2:])
+        result.append(tok)
+    return result
+
+
 def _parse_container(tokens, index, for_or_if=None):
     """Parse a high-level container, such as a list, tuple, etc."""
 
@@ -2724,7 +2780,10 @@ def _parse_container(tokens, index, for_or_if=None):
     while index < num_tokens:
         tok = Token(*tokens[index])
 
-        if tok.token_string in ',)]}':
+        if _is_fstring_text(tok):
+            items.append(Atom(tok))
+
+        elif tok.token_string in ',)]}':
             # First check if we're at the end of a list comprehension or
             # if-expression. Don't add the ending token as part of the list
             # comprehension or if-expression, because they aren't part of those
@@ -2792,7 +2851,7 @@ def _parse_tokens(tokens):
             # There's only one newline and it's at the end.
             break
 
-        if tok.token_string in '([{':
+        if tok.token_string in '([{' and not _is_fstring_text(tok):
             (container, index) = _parse_container(tokens, index)
             if not container:
                 return None
@@ -2861,6 +2920,8 @@ def _tokens_have_balanced_brackets(tokens):
     depth = 0
     for tok in tokens:
         token_string = tok[1]
+        if _is_fstring_text(tok):
+            continue
         if token_string in ('(', '[', '{'):
             depth += 1
         elif token_string in (')', ']', '}'):
@@ -2868,6 +2929,20 @@ def _tokens_have_balanced_brackets(tokens):
             if depth < 0:
                 return False
     return depth == 0
+
+
+def _has_self_documenting_expression(tokens):
+    """Return True if there is an f-string expression such as f"{x=}"."""
+    depth = 0
+    for index, tok in enumerate(tokens[:-1]):
+        if IS_SUPPORT_TOKEN_FSTRING:
+            if tok[0] == tokenize.FSTRING_START:
+                depth += 1
+            elif tok[0] == tokenize.FSTRING_END:
+                depth -= 1
+        if depth and tok[1] == '=' and tokens[index + 1][1] in ('}', '!', ':'):
+            return True
+    return False
 
 
 def _shorten_line_at_tokens_new(tokens, source, indentation,
@@ -2888,7 +2963,11 @@ def _shorten_line_at_tokens_new(tokens, source, indentation,
         # depth negative and crash, so leave the line unchanged.
         return
 
-    parsed_tokens = _parse_tokens(tokens)
+    if _has_self_documenting_expression(tokens):
+        # The whitespace in f"{x = }" is part of the resulting string.
+        return
+
+    parsed_tokens = _parse_tokens(_restore_fstring_text(tokens))
 
     if parsed_tokens:
         # Perform two reflows. The first one starts on the same line as the

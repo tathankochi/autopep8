@@ -4,6 +4,7 @@ Unit tests go in "UnitTests". System tests go in "SystemTests".
 
 """
 
+import ast
 import os
 import re
 import sys
@@ -7738,6 +7739,27 @@ foo = f"11111111111111111111111111111111111111111111111111111111111111111{
 """
         with autopep8_context(line, options=['--experimental']) as result:
             self.assertEqual(fixed, result)
+
+    def test_e501_experimental_keeps_fstring_text(self):
+        # Each line is too long, and has text or a format specification that
+        # looks like a bracket or a delimiter.
+        lines = [
+            r"""foo_value = some_function(f"[0-9]{{4}}-{value_1}", another_argument=value_number_two)""",
+            r"""foo_value = some_function(f"{{", value_number_one, f"}}{value_1}", value_number_two)""",
+            r"""foo_value = some_function(f"{value_1:{width}}", f"{value_2:,}", another_argument_2)""",
+            r"""foo_value = some_function(f"({value_1}", f"{value_2:>10}]", another_argument_name_2)""",
+            r"""foo_value = some_function(f"{value_1} not", f"\N{EM DASH}{value_2}for", another_argument)""",
+            r"""foo_value = some_function(f"{value_1!r}: {f'({value_2})'}", another_argument_name=2)""",
+            r"""foo_value = some_function(f"{value_1=}", {"k": 1}, f"{value_2=!r}", another_name=2)""",
+            r"""foo_value = some_function(f'''{value_1:,},{value_2} ({{{value_3}''', another_argument)""",
+        ]
+        for line in lines:
+            line += '\n'
+            with self.subTest(line=line):
+                with autopep8_context(line, options=['--experimental']) as result:
+                    self.assertNotEqual(line, result)
+                    self.assertEqual(ast.dump(ast.parse(line)),
+                                     ast.dump(ast.parse(result)))
 
 
 def fix_e266(source):
